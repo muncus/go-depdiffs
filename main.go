@@ -48,6 +48,7 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedDeps,
 		Dir:  modulePath,
+		Env:  append(os.Environ(), "GOWORK=off"),
 	}
 	pkgs, err := packages.Load(cfg, module)
 	// Note that the more nuanced error parsing of errors.Is() does not work on
@@ -82,11 +83,8 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 	return diffmod, nil
 }
 
-var modFlag = flag.String("m", "", "module import path")
-var oldVers = flag.String("old", "", "the current version of the module")
-var newVers = flag.String("new", "", "the current version of the module")
 var verbose = flag.Bool("v", false, "verbose output")
-var automode = flag.Bool("auto", false, "automatically look for available updates")
+var automode = flag.Bool("auto", true, "automatically look for available updates")
 
 const RiskLow = "low"
 const RiskMedium = "medium"
@@ -125,12 +123,11 @@ func main() {
 			if errors.Is(err, ErrNotInModCache) {
 				mv := fmt.Sprintf("%s@%s", p.Path, p.Update.Version)
 				slog.Warn("not in modcache. downloading", "pkg", mv)
-				output, err := DownloadModule(mv)
-				if err != nil {
+				output, dlerr := DownloadModule(mv)
+				if dlerr != nil {
 					slog.Error("error downloading module", "error", err, "output", output)
 				}
 				newmod, err = LoadModule(p.Path, p.Update.Version)
-				_ = err
 			}
 			if err != nil {
 				slog.Warn("failed to load new module from cache", "error", err)
@@ -153,9 +150,11 @@ func main() {
 				}
 				risk.IncompatibleChanges = append(risk.IncompatibleChanges, c)
 			}
-
 			updateRisks = append(updateRisks, risk)
 		}
+		// TODO: insert a "RiskAssessor" step, to bucket by estimated risk.
+		// Then bucket by risk. add flags to output specific buckets.
+
 		for _, pu := range updateRisks {
 			fmt.Printf("\n🗃️ ---- Update to %s@%s: \n", pu.Path, pu.UpdateVersion)
 			if pu.Error != nil {
