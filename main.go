@@ -45,6 +45,9 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 		return nil, fmt.Errorf("failed to escape module path %s - %w", module, err)
 	}
 	modulePath := path.Join(cacheBase, fmt.Sprintf("%s@%s", escapedmodname, version))
+	// Several Google libraries ship with a go.work file at the top of the repo,
+	// but since most users only use a subset of client libraries, these fail to
+	// load. so GOWORK is disabled.
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedDeps,
 		Dir:  modulePath,
@@ -85,6 +88,7 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 
 var verbose = flag.Bool("v", false, "verbose output")
 var automode = flag.Bool("auto", true, "automatically look for available updates")
+var risklevel = flag.String("risk", "", "risk level to output")
 
 const RiskLow = "low"
 const RiskMedium = "medium"
@@ -105,90 +109,80 @@ func main() {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
 	}
 
-	if *automode {
-		r, err := GetAvailableUpdates(".")
-		if err != nil {
-			log.Fatal(err)
-		}
-		var updateRisks []UpdateRisk
-		for _, p := range r {
-			risk := UpdateRisk{
-				Path:           p.Path,
-				CurrentVersion: p.Version,
-				UpdateVersion:  p.Update.Version,
-			}
-			slog.Info("update found", "pkg", p.Path, "v", p.Version, "vnew", fmt.Sprintf("%s@%s", p.Update.Path, p.Update.Version))
-			// TODO: use 'go mod download'(?) to add these to the mod cache.
-			newmod, err := LoadModule(p.Path, p.Update.Version)
-			if errors.Is(err, ErrNotInModCache) {
-				mv := fmt.Sprintf("%s@%s", p.Path, p.Update.Version)
-				slog.Warn("not in modcache. downloading", "pkg", mv)
-				output, dlerr := DownloadModule(mv)
-				if dlerr != nil {
-					slog.Error("error downloading module", "error", err, "output", output)
-				}
-				newmod, err = LoadModule(p.Path, p.Update.Version)
-			}
-			if err != nil {
-				slog.Warn("failed to load new module from cache", "error", err)
-				risk.Error = err
-				updateRisks = append(updateRisks, risk)
-				continue
-			}
-			oldmod, err := LoadModule(p.Path, p.Version)
-			if err != nil {
-				slog.Error("failed to load modle", "module", p.Path, "version", p.Version)
-				risk.Error = err
-				updateRisks = append(updateRisks, risk)
-				continue
-			}
-			slog.Debug("diffing... ")
-			report := apidiff.ModuleChanges(oldmod, newmod)
-			for _, c := range report.Changes {
-				if c.Compatible {
-					continue
-				}
-				risk.IncompatibleChanges = append(risk.IncompatibleChanges, c)
-			}
-			updateRisks = append(updateRisks, risk)
-		}
-		// TODO: insert a "RiskAssessor" step, to bucket by estimated risk.
-		// Then bucket by risk. add flags to output specific buckets.
-
-		for _, pu := range updateRisks {
-			fmt.Printf("\n🗃️ ---- Update to %s@%s: \n", pu.Path, pu.UpdateVersion)
-			if pu.Error != nil {
-				fmt.Printf("    🙈 inconclusive. error loading module: %s\n", pu.Error.Error())
-				// slog.Error("Failed to load", "pkg", pu.Path, "error", pu.Error)
-				continue
-			}
-			if len(pu.IncompatibleChanges) > 0 {
-				fmt.Printf("   🚩 Incompatible changes: \n")
-				if *verbose {
-					for _, c := range pu.IncompatibleChanges {
-						fmt.Println(c.Message)
-					}
-				}
-			} else {
-				fmt.Printf("   ✅ Changes Compatible! \n")
-			}
-		}
-		os.Exit(0)
+	r, err := GetAvailableUpdates(".")
+	if err != nil {
+		log.Fatal(err)
 	}
+	var updateRisks []UpdateRisk
+	for _, p := range r {
+		risk := UpdateRisk{
+			Path:           p.Path,
+			CurrentVersion: p.Version,
+			UpdateVersion:  p.Update.Version,
+		}
+		slog.Info("update found", "pkg", p.Path, "v", p.Version, "vnew", fmt.Sprintf("%s@%s", p.Update.Path, p.Update.Version))
+		newmod, err := LoadModule(p.Path, p.Update.Version)
+		if errors.Is(err, ErrNotInModCache) {
+			mv := fmt.Sprintf("%s@%s", p.Path, p.Update.Version)
+			slog.Warn("not in modcache. downloading", "pkg", mv)
+			output, dlerr := DownloadModule(mv)
+			if dlerr != nil {
+				slog.Error("error downloading module", "error", err, "output", output)
+				continue
+			}
+			newmod, err = LoadModule(p.Path, p.Update.Version)
+		}
+		if err != nil {
+			slog.Warn("failed to load new module from cache", "error", err)
+			risk.Error = err
+			updateRisks = append(updateRisks, risk)
+			continue
+		}
+		oldmod, err := LoadModule(p.Path, p.Version)
+		if err != nil {
+			slog.Error("failed to load modle", "module", p.Path, "version", p.Version)
+			risk.Error = err
+			updateRisks = append(updateRisks, risk)
+			continue
+		}
+		slog.Debug("diffing... ")
+		report := apidiff.ModuleChanges(oldmod, newmod)
+		for _, c := range report.Changes {
+			if c.Compatible {
+				continue
+			}
+			risk.IncompatibleChanges = append(risk.IncompatibleChanges, c)
+		}
+		// TODO: use a less naive scoring metric.
+		if len(risk.IncompatibleChanges) == 0 {
+			risk.Risk = RiskLow
+		} else {
+			risk.Risk = RiskHigh
+		}
+		updateRisks = append(updateRisks, risk)
+	}
+	// TODO: insert a "RiskAssessor" step, to bucket by estimated risk.
+	// Then bucket by risk. add flags to output specific buckets.
 
-	// slog.Debug("loading old library")
-	// oldModule, err := LoadModule(*modFlag, *oldVers)
-	// if err != nil {
-	// 	slog.Warn("error loading module from cache", "error", err)
-	// }
-	// slog.Debug("loading new library")
-	// newModule, err := LoadModule(*modFlag, *newVers)
-	// if err != nil {
-	// 	log.Fatalf("error loading module from cache: %v", err)
-	// }
-	// slog.Debug("diffing... ")
-	// report := apidiff.ModuleChanges(oldModule, newModule)
-
-	// // TODO: jsonify these so we can do multiple modules in a single run.
-	// report.TextIncompatible(os.Stdout, true)
+	for _, pu := range updateRisks {
+		if *risklevel != "" && pu.Risk != *risklevel {
+			continue
+		}
+		if pu.Error != nil {
+			fmt.Printf("    🙈 inconclusive. error loading module: %s\n", pu.Error.Error())
+			// slog.Error("Failed to load", "pkg", pu.Path, "error", pu.Error)
+			continue
+		}
+		if len(pu.IncompatibleChanges) > 0 {
+			fmt.Printf("🚩️ Incompatible Update to %s@%s: \n", pu.Path, pu.UpdateVersion)
+			if *verbose {
+				for _, c := range pu.IncompatibleChanges {
+					fmt.Println(c.Message)
+				}
+			}
+		} else {
+			fmt.Printf("✅ Low Risk Update: go get %s@%s\n", pu.Path, pu.UpdateVersion)
+		}
+	}
+	os.Exit(0)
 }
