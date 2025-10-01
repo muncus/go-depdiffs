@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/muncus/go-depdiffs/risk"
 	"golang.org/x/exp/apidiff"
 	modlib "golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
@@ -47,7 +49,7 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 	modulePath := path.Join(cacheBase, fmt.Sprintf("%s@%s", escapedmodname, version))
 	// Several Google libraries ship with a go.work file at the top of the repo,
 	// but since most users only use a subset of client libraries, these fail to
-	// load. so GOWORK is disabled.
+	// load. So we disable GOWORK for this loading.
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax | packages.NeedDeps,
 		Dir:  modulePath,
@@ -87,24 +89,12 @@ func LoadModule(module string, version string) (*apidiff.Module, error) {
 }
 
 var verbose = flag.Bool("v", false, "verbose output")
-var automode = flag.Bool("auto", true, "automatically look for available updates")
-var risklevel = flag.String("risk", "", "risk level to output")
-
-const RiskLow = "low"
-const RiskMedium = "medium"
-const RiskHigh = "high"
-
-type UpdateRisk struct {
-	Path                string
-	CurrentVersion      string
-	UpdateVersion       string
-	IncompatibleChanges []apidiff.Change
-	Risk                string
-	Error               error
-}
+var riskSelector = flag.String("risk", "", "only output updates with this risk level")
+var outputJson = flag.Bool("json", false, "print output in json format")
 
 func main() {
 	flag.Parse()
+
 	if *verbose {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
 	}
@@ -113,9 +103,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var updateRisks []UpdateRisk
+	var updateRisks []risk.UpdateRisk
 	for _, p := range r {
-		risk := UpdateRisk{
+		r := risk.UpdateRisk{
 			Path:           p.Path,
 			CurrentVersion: p.Version,
 			UpdateVersion:  p.Update.Version,
@@ -134,15 +124,15 @@ func main() {
 		}
 		if err != nil {
 			slog.Warn("failed to load new module from cache", "error", err)
-			risk.Error = err
-			updateRisks = append(updateRisks, risk)
+			r.Error = err
+			updateRisks = append(updateRisks, r)
 			continue
 		}
 		oldmod, err := LoadModule(p.Path, p.Version)
 		if err != nil {
-			slog.Error("failed to load modle", "module", p.Path, "version", p.Version)
-			risk.Error = err
-			updateRisks = append(updateRisks, risk)
+			slog.Error("failed to load module", "module", p.Path, "version", p.Version)
+			r.Error = err
+			updateRisks = append(updateRisks, r)
 			continue
 		}
 		slog.Debug("diffing... ")
@@ -151,33 +141,34 @@ func main() {
 			if c.Compatible {
 				continue
 			}
-			risk.IncompatibleChanges = append(risk.IncompatibleChanges, c)
+			r.IncompatibleChanges = append(r.IncompatibleChanges, c)
 		}
 		// TODO: use a less naive scoring metric.
-		if len(risk.IncompatibleChanges) == 0 {
-			risk.Risk = RiskLow
-		} else {
-			risk.Risk = RiskHigh
-		}
-		updateRisks = append(updateRisks, risk)
+		r.Risk = risk.NaiveRisk(r)
+		updateRisks = append(updateRisks, r)
 	}
-	// TODO: insert a "RiskAssessor" step, to bucket by estimated risk.
-	// Then bucket by risk. add flags to output specific buckets.
 
 	for _, pu := range updateRisks {
-		if *risklevel != "" && pu.Risk != *risklevel {
+		if *riskSelector != "" && pu.Risk != *riskSelector {
+			continue
+		}
+		if *outputJson {
+			jout, _ := json.Marshal(pu)
+			fmt.Println(string(jout))
 			continue
 		}
 		if pu.Error != nil {
 			fmt.Printf("    🙈 inconclusive. error loading module: %s\n", pu.Error.Error())
-			// slog.Error("Failed to load", "pkg", pu.Path, "error", pu.Error)
+			if *verbose {
+				fmt.Printf(" %s\n", pu.Error)
+			}
 			continue
 		}
 		if len(pu.IncompatibleChanges) > 0 {
 			fmt.Printf("🚩️ Incompatible Update to %s@%s: \n", pu.Path, pu.UpdateVersion)
 			if *verbose {
 				for _, c := range pu.IncompatibleChanges {
-					fmt.Println(c.Message)
+					fmt.Printf(" %s\n", c.Message)
 				}
 			}
 		} else {

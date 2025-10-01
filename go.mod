@@ -1,4 +1,4 @@
-module github.com/muncus/go-safeupdates
+module github.com/muncus/go-depdiffs
 
 go 1.24.2
 
