@@ -43,7 +43,7 @@ go-depdiffs
 To update all low-risk dependencies:
 
 ```
-go-diffdeps --json 2>/dev/null | jq '. | "\(.Path)@\(.UpdateVersion)"' | xargs go get
+go-diffdeps --risk low --json 2>/dev/null | jq '. | "\(.Path)@\(.UpdateVersion)"' | xargs go get
 ```
 
 To review high risk dependencies:
